@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="96" fill="#14161A"/>
-  <rect x="96" y="96" width="320" height="320" rx="16" fill="none" stroke="#2B2F37" stroke-width="6"/>
-  <line x1="96" y1="180" x2="416" y2="180" stroke="#2B2F37" stroke-width="4" stroke-dasharray="10 8"/>
-  <line x1="96" y1="256" x2="416" y2="256" stroke="#2B2F37" stroke-width="4" stroke-dasharray="10 8"/>
-  <line x1="96" y1="332" x2="416" y2="332" stroke="#2B2F37" stroke-width="4" stroke-dasharray="10 8"/>
-  <text x="256" y="150" font-family="Georgia, 'Times New Roman', serif" font-size="64" fill="#C9A464" text-anchor="middle">₹</text>
-  <text x="256" y="410" font-family="'Courier New', monospace" font-size="40" font-weight="bold" fill="#E7E8EA" text-anchor="middle" letter-spacing="4">LEDGER</text>
-</svg>
