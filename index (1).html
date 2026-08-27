@@ -1,0 +1,814 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Ledger — Money Manager</title>
+<meta name="theme-color" content="#14161A" />
+<link rel="manifest" href="manifest.json" />
+<link rel="icon" href="icon.svg" type="image/svg+xml" />
+<meta name="mobile-web-app-capable" content="yes" />
+<style>
+  :root {
+    --bg: #14161A; --surface: #1B1E24; --surface2: #21252C; --border: #2B2F37;
+    --text: #E7E8EA; --muted: #8A8F98; --income: #5FAE8A; --expense: #C97064;
+    --gold: #C9A464; --transfer: #6E93B3;
+    --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Consolas, "Liberation Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--font-body); }
+  #app { min-height: 100vh; max-width: 640px; margin: 0 auto; position: relative; }
+  ::-webkit-scrollbar { height: 6px; width: 6px; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+  button { cursor: pointer; border: none; font-family: var(--font-body); }
+  button:active { transform: scale(0.98); }
+  input, select { font-family: var(--font-body); background: var(--surface2); border: 1px solid var(--border); border-radius: 6px; padding: 9px 10px; color: var(--text); font-size: 13px; box-sizing: border-box; }
+  input:focus, select:focus { outline: 1px solid var(--gold); }
+  .row:hover { background: var(--surface2); }
+  .tab:hover { color: var(--text) !important; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); font-weight: 500; }
+  .empty { padding: 22px 8px; color: var(--muted); font-size: 13px; text-align: center; border: 1px dashed var(--border); border-radius: 8px; margin-top: 12px; }
+  .btn-gold { background: var(--gold); color: #14161A; padding: 8px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; }
+  .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 5px 8px; font-size: 11px; }
+  .modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 50; }
+  .modal-box { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; width: 100%; max-width: 380px; max-height: 85vh; overflow-y: auto; }
+  .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 14px; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script>
+"use strict";
+
+// ---------------- constants ----------------
+var CURRENCIES = [
+  { code: "INR", symbol: "\u20B9" }, { code: "USD", symbol: "$" }, { code: "EUR", symbol: "\u20AC" },
+  { code: "GBP", symbol: "\u00A3" }, { code: "JPY", symbol: "\u00A5" }, { code: "AUD", symbol: "A$" },
+];
+var EXPENSE_CATEGORIES = ["Food", "Transport", "Housing", "Utilities", "Entertainment", "Health", "Shopping", "Education", "Other"];
+var INCOME_CATEGORIES = ["Salary", "Freelance", "Investment", "Gift", "Other"];
+var CATEGORY_COLOR = {
+  Food: "#C97064", Transport: "#6E93B3", Housing: "#C9A464", Utilities: "#8AA6A3",
+  Entertainment: "#A188B0", Health: "#5FAE8A", Shopping: "#B58A5E", Education: "#7CA0C7",
+  Other: "#8A8F98", Salary: "#5FAE8A", Freelance: "#6E93B3", Investment: "#C9A464", Gift: "#A188B0",
+};
+var FALLBACK_PALETTE = ["#8AA6A3", "#B58A5E", "#A188B0", "#7CA0C7", "#9C8563", "#7C9473", "#B07A9E", "#6FA3A0", "#A99B6E"];
+var ACCOUNT_TYPES = ["Bank", "Cash", "Card", "Wallet", "Other"];
+var STORAGE_KEY = "ledger-money-manager-data";
+var NAV = [
+  { id: "dashboard", label: "Overview" }, { id: "transactions", label: "Ledger" },
+  { id: "budgets", label: "Budgets" }, { id: "goals", label: "Goals" },
+  { id: "accounts", label: "Accounts" }, { id: "settings", label: "Settings" },
+];
+
+// ---------------- helpers ----------------
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+function monthKey(d) { var dt = new Date(d); return dt.getFullYear() + "-" + dt.getMonth(); }
+function fmtDate(d) { var dt = new Date(d); return dt.toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" }); }
+function esc(s) {
+  if (s == null) return "";
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function categoryColor(cat) {
+  if (CATEGORY_COLOR[cat]) return CATEGORY_COLOR[cat];
+  var hash = 0;
+  for (var i = 0; i < cat.length; i++) hash = (hash * 31 + cat.charCodeAt(i)) >>> 0;
+  return FALLBACK_PALETTE[hash % FALLBACK_PALETTE.length];
+}
+function goalReminder(g) {
+  if (!g.deadline || g.saved >= g.target) return null;
+  var daysLeft = Math.ceil((new Date(g.deadline) - new Date()) / 86400000);
+  if (daysLeft < 0) return { level: "overdue", label: "Overdue by " + Math.abs(daysLeft) + "d" };
+  if (daysLeft <= 14) return { level: "due", label: daysLeft === 0 ? "Due today" : "Due in " + daysLeft + "d" };
+  return null;
+}
+
+var DEFAULT_DATA = {
+  accounts: [{ id: uid(), name: "Cash", type: "Cash", initialBalance: 0 }],
+  transactions: [], budgets: [], goals: [],
+  settings: { currency: "INR" },
+  customCategories: { expense: [], income: [] },
+};
+
+function loadData() {
+  try {
+    var raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      if (!parsed.customCategories) parsed.customCategories = { expense: [], income: [] };
+      return parsed;
+    }
+  } catch (e) {}
+  return DEFAULT_DATA;
+}
+function saveData() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch (e) {} }
+
+// ---------------- state ----------------
+var data = loadData();
+var ui = {
+  tab: "dashboard",
+  txFilter: { type: "all", account: "all", search: "", range: "all", from: "", to: "" },
+  dashboardMonth: monthKey(new Date()),
+  modal: null,
+  confirmReset: false,
+};
+
+function getExpenseCats() { return EXPENSE_CATEGORIES.concat((data.customCategories && data.customCategories.expense) || []); }
+function getIncomeCats() { return INCOME_CATEGORIES.concat((data.customCategories && data.customCategories.income) || []); }
+
+function currency() { return CURRENCIES.filter(function (c) { return c.code === data.settings.currency; })[0] || CURRENCIES[0]; }
+function fmt(n) {
+  var cur = currency();
+  var sign = n < 0 ? "-" : "";
+  return sign + cur.symbol + Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function balanceOf(accId) {
+  var acc = data.accounts.filter(function (a) { return a.id === accId; })[0];
+  if (!acc) return 0;
+  var bal = acc.initialBalance;
+  data.transactions.forEach(function (t) {
+    if (t.type === "income" && t.accountId === accId) bal += t.amount;
+    else if (t.type === "expense" && t.accountId === accId) bal -= t.amount;
+    else if (t.type === "transfer") {
+      if (t.accountId === accId) bal -= t.amount;
+      if (t.toAccountId === accId) bal += t.amount;
+    }
+  });
+  return bal;
+}
+
+// ---------------- render root ----------------
+function render() {
+  var active = document.activeElement;
+  var activeId = active && active.id;
+  var selStart = active && typeof active.selectionStart === "number" ? active.selectionStart : null;
+  var selEnd = active && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
+
+  document.getElementById("app").innerHTML = renderApp();
+
+  if (activeId) {
+    var el = document.getElementById(activeId);
+    if (el) {
+      el.focus();
+      if (selStart != null && el.setSelectionRange) {
+        try { el.setSelectionRange(selStart, selEnd); } catch (e) {}
+      }
+    }
+  }
+}
+
+function renderApp() {
+  var netWorth = data.accounts.reduce(function (s, a) { return s + balanceOf(a.id); }, 0);
+  var now = new Date();
+  var thisMonthKey = now.getFullYear() + "-" + now.getMonth();
+  var monthTx = data.transactions.filter(function (t) { return monthKey(t.date) === thisMonthKey; });
+  var monthIncome = monthTx.filter(function (t) { return t.type === "income"; }).reduce(function (s, t) { return s + t.amount; }, 0);
+  var monthExpense = monthTx.filter(function (t) { return t.type === "expense"; }).reduce(function (s, t) { return s + t.amount; }, 0);
+
+  var html = "";
+  html += '<div style="padding:20px 20px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">';
+  html += '<div><div class="label" style="margin-bottom:4px;">Net worth</div>';
+  html += '<div style="font-family:var(--font-mono);font-size:28px;font-weight:500;color:' + (netWorth < 0 ? "var(--expense)" : "var(--text)") + ';border-bottom:3px double var(--border);display:inline-block;padding-bottom:2px;">' + fmt(netWorth) + '</div></div>';
+  html += '<div style="display:flex;gap:20px;">';
+  html += '<div style="text-align:right;"><div class="label">In (mo)</div><div style="font-family:var(--font-mono);color:var(--income);font-size:15px;">' + fmt(monthIncome) + '</div></div>';
+  html += '<div style="text-align:right;"><div class="label">Out (mo)</div><div style="font-family:var(--font-mono);color:var(--expense);font-size:15px;">' + fmt(monthExpense) + '</div></div>';
+  html += '</div></div>';
+
+  html += '<div style="display:flex;gap:4px;padding:0 12px;border-bottom:1px solid var(--border);overflow-x:auto;background:var(--surface);position:sticky;top:0;z-index:5;">';
+  NAV.forEach(function (n) {
+    var active = ui.tab === n.id;
+    html += '<button class="tab" onclick="setTab(\'' + n.id + '\')" style="padding:12px;background:transparent;color:' + (active ? "var(--text)" : "var(--muted)") + ';border-bottom:2px solid ' + (active ? "var(--gold)" : "transparent") + ';font-size:13px;font-weight:500;white-space:nowrap;">' + n.label + '</button>';
+  });
+  html += '</div>';
+
+  html += '<div style="padding:16px;padding-bottom:40px;">';
+  if (ui.tab === "dashboard") html += renderDashboard();
+  else if (ui.tab === "transactions") html += renderTransactions();
+  else if (ui.tab === "budgets") html += renderBudgets();
+  else if (ui.tab === "goals") html += renderGoals();
+  else if (ui.tab === "accounts") html += renderAccounts();
+  else if (ui.tab === "settings") html += renderSettings();
+  html += '</div>';
+
+  if (ui.modal) html += renderModal();
+
+  return html;
+}
+
+function setTab(t) { ui.tab = t; ui.modal = null; render(); }
+
+// ---------------- dashboard ----------------
+function renderDashboard() {
+  var goals = data.goals;
+  var reminders = goals.map(function (g) { return { g: g, r: goalReminder(g) }; }).filter(function (x) { return x.r; });
+
+  var html = '<div style="display:flex;flex-direction:column;gap:20px;">';
+
+  if (reminders.length > 0) {
+    html += '<div style="display:flex;flex-direction:column;gap:8px;">';
+    reminders.forEach(function (item) {
+      var g = item.g, r = item.r;
+      var over = r.level === "overdue";
+      html += '<div style="display:flex;align-items:center;justify-content:space-between;background:' + (over ? "rgba(201,112,100,0.12)" : "rgba(201,164,100,0.12)") + ';border:1px solid ' + (over ? "var(--expense)" : "var(--gold)") + ';border-radius:8px;padding:10px 14px;font-size:13px;">';
+      html += '<span style="color:var(--text);">' + esc(g.name) + ' \u2014 goal deadline</span>';
+      html += '<span style="color:' + (over ? "var(--expense)" : "var(--gold)") + ';font-weight:600;">' + r.label + '</span></div>';
+    });
+    html += '</div>';
+  }
+
+  var transactions = data.transactions;
+  var availableMonths = Array.from(new Set(transactions.map(function (t) { return monthKey(t.date); }).concat([monthKey(new Date())])))
+    .sort(function (a, b) {
+      var ap = a.split("-").map(Number), bp = b.split("-").map(Number);
+      return bp[0] - ap[0] || bp[1] - ap[1];
+    });
+  function monthLabel(key) {
+    var p = key.split("-").map(Number);
+    return new Date(p[0], p[1], 1).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  }
+  var monthExpTx = transactions.filter(function (t) { return monthKey(t.date) === ui.dashboardMonth && t.type === "expense"; });
+  var spendByCat = {};
+  monthExpTx.forEach(function (t) { spendByCat[t.category] = (spendByCat[t.category] || 0) + t.amount; });
+  var catEntries = Object.keys(spendByCat).map(function (k) { return [k, spendByCat[k]]; }).sort(function (a, b) { return b[1] - a[1]; });
+  var totalSpend = catEntries.reduce(function (s, e) { return s + e[1]; }, 0);
+  var gradParts = []; var acc0 = 0;
+  catEntries.forEach(function (e) {
+    var pct = totalSpend ? (e[1] / totalSpend) * 100 : 0;
+    gradParts.push(categoryColor(e[0]) + " " + acc0 + "% " + (acc0 + pct) + "%");
+    acc0 += pct;
+  });
+  var donutBg = gradParts.length ? "conic-gradient(" + gradParts.join(", ") + ")" : "var(--border)";
+
+  html += '<div style="display:flex;gap:16px;flex-wrap:wrap;">';
+  html += '<div class="card" style="flex:1 1 260px;">';
+  html += '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">';
+  html += '<div class="label">Spending by category</div>';
+  html += '<select onchange="setDashboardMonth(this.value)" style="padding:5px 8px;font-size:12px;">';
+  availableMonths.forEach(function (k) { html += '<option value="' + k + '"' + (k === ui.dashboardMonth ? " selected" : "") + '>' + monthLabel(k) + '</option>'; });
+  html += '</select></div>';
+  if (totalSpend === 0) {
+    html += '<div class="empty">No expenses logged for this month. Add one to see the breakdown.</div>';
+  } else {
+    html += '<div style="display:flex;align-items:center;gap:18px;margin-top:12px;">';
+    html += '<div style="width:110px;height:110px;border-radius:50%;background:' + donutBg + ';flex-shrink:0;position:relative;">';
+    html += '<div style="position:absolute;inset:15px;border-radius:50%;background:var(--surface);display:flex;align-items:center;justify-content:center;font-family:var(--font-mono);font-size:12px;color:var(--muted);text-align:center;">' + fmt(totalSpend) + '</div></div>';
+    html += '<div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:0;">';
+    catEntries.slice(0, 5).forEach(function (e) {
+      html += '<div style="display:flex;align-items:center;justify-content:space-between;font-size:13px;">';
+      html += '<span style="display:flex;align-items:center;gap:6px;color:var(--text);"><span style="width:8px;height:8px;border-radius:50%;background:' + categoryColor(e[0]) + ';display:inline-block;"></span>' + esc(e[0]) + '</span>';
+      html += '<span style="font-family:var(--font-mono);color:var(--muted);">' + fmt(e[1]) + '</span></div>';
+    });
+    html += '</div></div>';
+  }
+  html += '</div>';
+
+  var budgetsWithProgress = computeBudgetsWithProgress();
+  html += '<div class="card" style="flex:1 1 260px;">';
+  html += '<div class="label">Budget status</div>';
+  if (budgetsWithProgress.length === 0) {
+    html += '<div class="empty">No budgets set. Create one to track category limits.</div>';
+  } else {
+    html += '<div style="display:flex;flex-direction:column;gap:14px;margin-top:12px;">';
+    budgetsWithProgress.slice(0, 4).forEach(function (b) { html += renderBudgetBar(b); });
+    html += '</div>';
+  }
+  html += '</div></div>';
+
+  var recentTx = data.transactions.slice().sort(function (a, b) { return new Date(b.date) - new Date(a.date); }).slice(0, 6);
+  html += '<div class="card">';
+  html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">';
+  html += '<div class="label">Recent entries</div><button class="btn-gold" onclick="openTransactionModal()">+ Add entry</button></div>';
+  html += recentTx.length === 0
+    ? '<div class="empty">Nothing logged yet. Add your first transaction to start the ledger.</div>'
+    : renderLedgerList(recentTx);
+  html += '</div></div>';
+
+  return html;
+}
+
+function setDashboardMonth(k) { ui.dashboardMonth = k; render(); }
+
+function renderBudgetBar(b) {
+  var limit = b.effectiveLimit;
+  var over = b.spent > limit;
+  var html = '<div><div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:6px;">';
+  html += '<span>' + esc(b.category) + (b.rolloverAmount > 0 ? '<span style="color:var(--income);font-size:11px;margin-left:6px;">+rollover</span>' : '') + '</span>';
+  html += '<span style="font-family:var(--font-mono);color:' + (over ? "var(--expense)" : "var(--muted)") + ';">' + fmt(b.spent) + ' / ' + fmt(limit) + '</span></div>';
+  html += '<div style="height:6px;background:var(--border);border-radius:3px;overflow:hidden;"><div style="width:' + b.pct + '%;background:' + (over ? "var(--expense)" : "var(--gold)") + ';height:100%;"></div></div></div>';
+  return html;
+}
+
+function renderLedgerList(items) {
+  var html = "<div>";
+  items.forEach(function (t, i) {
+    var acc = data.accounts.filter(function (a) { return a.id === t.accountId; })[0];
+    var toAcc = data.accounts.filter(function (a) { return a.id === t.toAccountId; })[0];
+    var color = t.type === "income" ? "var(--income)" : t.type === "expense" ? "var(--expense)" : "var(--transfer)";
+    html += '<div class="row" style="display:flex;align-items:center;justify-content:space-between;padding:10px 4px;border-top:' + (i === 0 ? "none" : "1px dashed var(--border)") + ';">';
+    html += '<div style="display:flex;align-items:center;gap:10px;min-width:0;">';
+    html += '<span style="width:4px;height:30px;border-radius:2px;flex-shrink:0;background:' + color + ';"></span>';
+    html += '<div style="min-width:0;"><div style="font-size:13px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(t.note || t.category || (t.type === "transfer" ? "Transfer" : "Entry")) + '</div>';
+    html += '<div style="font-size:11px;color:var(--muted);">' + fmtDate(t.date) + ' \u00B7 ' + (t.type === "transfer" ? esc(acc ? acc.name : "\u2014") + " \u2192 " + esc(toAcc ? toAcc.name : "\u2014") : esc(acc ? acc.name : "\u2014")) + '</div></div></div>';
+    html += '<div style="font-family:var(--font-mono);font-size:14px;flex-shrink:0;margin-left:12px;color:' + color + ';">' + (t.type === "income" ? "+" : t.type === "expense" ? "-" : "\u21C4") + " " + fmt(t.amount) + '</div></div>';
+  });
+  html += "</div>";
+  return html;
+}
+
+// ---------------- budgets computation ----------------
+function computeBudgetsWithProgress() {
+  var now = new Date();
+  var thisMonthKey = now.getFullYear() + "-" + now.getMonth();
+  var monthTx = data.transactions.filter(function (t) { return monthKey(t.date) === thisMonthKey; });
+  var spendByCategory = {};
+  monthTx.filter(function (t) { return t.type === "expense"; }).forEach(function (t) { spendByCategory[t.category] = (spendByCategory[t.category] || 0) + t.amount; });
+
+  return data.budgets.map(function (b) {
+    var spent = spendByCategory[b.category] || 0;
+    var rolloverAmount = 0;
+    if (b.rollover) {
+      var prevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      var prevKey = prevDate.getFullYear() + "-" + prevDate.getMonth();
+      var prevSpent = data.transactions.filter(function (t) { return t.type === "expense" && t.category === b.category && monthKey(t.date) === prevKey; }).reduce(function (s, t) { return s + t.amount; }, 0);
+      rolloverAmount = Math.max(0, b.limit - prevSpent);
+    }
+    var effectiveLimit = b.limit + rolloverAmount;
+    return Object.assign({}, b, { spent: spent, rolloverAmount: rolloverAmount, effectiveLimit: effectiveLimit, pct: effectiveLimit ? Math.min(100, (spent / effectiveLimit) * 100) : 0 });
+  });
+}
+
+// ---------------- transactions tab ----------------
+function setFilter(key, val) { ui.txFilter[key] = val; render(); }
+
+function getFilteredTx() {
+  var now = new Date();
+  function inDateRange(t) {
+    if (ui.txFilter.range === "all" || !ui.txFilter.range) return true;
+    var d = new Date(t.date);
+    if (ui.txFilter.range === "week") {
+      var start = new Date(now); start.setDate(now.getDate() - now.getDay()); start.setHours(0, 0, 0, 0);
+      return d >= start;
+    }
+    if (ui.txFilter.range === "month") return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
+    if (ui.txFilter.range === "custom") {
+      if (ui.txFilter.from && d < new Date(ui.txFilter.from)) return false;
+      if (ui.txFilter.to && d > new Date(ui.txFilter.to + "T23:59:59")) return false;
+      return true;
+    }
+    return true;
+  }
+  return data.transactions.filter(function (t) { return ui.txFilter.type === "all" || t.type === ui.txFilter.type; })
+    .filter(function (t) { return ui.txFilter.account === "all" || t.accountId === ui.txFilter.account || t.toAccountId === ui.txFilter.account; })
+    .filter(inDateRange)
+    .filter(function (t) {
+      if (!ui.txFilter.search) return true;
+      var s = ui.txFilter.search.toLowerCase();
+      return (t.note || "").toLowerCase().indexOf(s) !== -1 || (t.category || "").toLowerCase().indexOf(s) !== -1;
+    })
+    .sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
+}
+
+function renderTransactions() {
+  var filtered = getFilteredTx();
+  var html = '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center;">';
+  html += '<input id="search-input" placeholder="Search notes or category" value="' + esc(ui.txFilter.search) + '" oninput="setFilter(\'search\', this.value)" style="flex:1 1 180px;">';
+  html += '<select onchange="setFilter(\'type\', this.value)" style="padding:8px 10px;">';
+  ["all", "income", "expense", "transfer"].forEach(function (v) {
+    html += '<option value="' + v + '"' + (ui.txFilter.type === v ? " selected" : "") + '>' + (v === "all" ? "All types" : v.charAt(0).toUpperCase() + v.slice(1)) + '</option>';
+  });
+  html += '</select>';
+  html += '<select onchange="setFilter(\'account\', this.value)" style="padding:8px 10px;"><option value="all"' + (ui.txFilter.account === "all" ? " selected" : "") + '>All accounts</option>';
+  data.accounts.forEach(function (a) { html += '<option value="' + a.id + '"' + (ui.txFilter.account === a.id ? " selected" : "") + '>' + esc(a.name) + '</option>'; });
+  html += '</select>';
+  html += '<select onchange="setFilter(\'range\', this.value)" style="padding:8px 10px;">';
+  [["all", "All time"], ["week", "This week"], ["month", "This month"], ["custom", "Custom range"]].forEach(function (v) {
+    html += '<option value="' + v[0] + '"' + (ui.txFilter.range === v[0] ? " selected" : "") + '>' + v[1] + '</option>';
+  });
+  html += '</select>';
+  if (ui.txFilter.range === "custom") {
+    html += '<input type="date" value="' + esc(ui.txFilter.from) + '" onchange="setFilter(\'from\', this.value)">';
+    html += '<span style="color:var(--muted);font-size:12px;">to</span>';
+    html += '<input type="date" value="' + esc(ui.txFilter.to) + '" onchange="setFilter(\'to\', this.value)">';
+  }
+  html += '<button class="btn-gold" onclick="openTransactionModal()">+ Add entry</button></div>';
+
+  html += '<div class="card" style="padding:14px;">';
+  if (filtered.length === 0) {
+    html += '<div class="empty">No transactions match. Adjust filters or add a new entry.</div>';
+  } else {
+    filtered.forEach(function (t, i) {
+      var acc = data.accounts.filter(function (a) { return a.id === t.accountId; })[0];
+      var toAcc = data.accounts.filter(function (a) { return a.id === t.toAccountId; })[0];
+      var color = t.type === "income" ? "var(--income)" : t.type === "expense" ? "var(--expense)" : "var(--transfer)";
+      html += '<div class="row" style="display:flex;align-items:center;justify-content:space-between;padding:10px 4px;border-top:' + (i === 0 ? "none" : "1px dashed var(--border)") + ';">';
+      html += '<div style="display:flex;align-items:center;gap:10px;min-width:0;">';
+      html += '<span style="width:4px;height:30px;border-radius:2px;flex-shrink:0;background:' + color + ';"></span>';
+      html += '<div style="min-width:0;"><div style="font-size:13px;color:var(--text);">' + esc(t.note || t.category) + '</div>';
+      html += '<div style="font-size:11px;color:var(--muted);">' + fmtDate(t.date) + ' \u00B7 ' + esc(t.category) + ' \u00B7 ' + (t.type === "transfer" ? esc(acc ? acc.name : "\u2014") + " \u2192 " + esc(toAcc ? toAcc.name : "\u2014") : esc(acc ? acc.name : "\u2014")) + '</div></div></div>';
+      html += '<div style="display:flex;align-items:center;gap:8px;">';
+      html += '<div style="font-family:var(--font-mono);font-size:14px;color:' + color + ';">' + (t.type === "income" ? "+" : t.type === "expense" ? "-" : "\u21C4") + " " + fmt(t.amount) + '</div>';
+      html += '<button class="btn-ghost" onclick="openTransactionModal(\'' + t.id + '\')">Edit</button>';
+      html += '<button class="btn-ghost" onclick="deleteTransaction(\'' + t.id + '\')">Del</button></div></div>';
+    });
+  }
+  html += '</div>';
+  return html;
+}
+
+function deleteTransaction(id) { data.transactions = data.transactions.filter(function (t) { return t.id !== id; }); saveData(); render(); }
+
+// ---------------- budgets tab ----------------
+function renderBudgets() {
+  var budgetsWithProgress = computeBudgetsWithProgress();
+  var html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">';
+  html += '<div class="label">Monthly budgets</div><button class="btn-gold" onclick="openBudgetModal()">+ New budget</button></div>';
+  if (budgetsWithProgress.length === 0) {
+    html += '<div class="empty">No budgets yet. Set a monthly limit per category to track overspending.</div>';
+  } else {
+    html += '<div class="grid-cards">';
+    budgetsWithProgress.forEach(function (b) {
+      var limit = b.effectiveLimit, over = b.spent > limit;
+      html += '<div class="card">';
+      html += '<div style="display:flex;justify-content:space-between;align-items:flex-start;">';
+      html += '<div><div style="font-size:14px;font-weight:600;">' + esc(b.category) + '</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">Monthly limit' + (b.rollover ? '<span style="color:var(--income);"> \u00B7 rollover on</span>' : '') + '</div></div>';
+      html += '<div style="display:flex;gap:6px;"><button class="btn-ghost" onclick="openBudgetModal(\'' + b.id + '\')">Edit</button><button class="btn-ghost" onclick="deleteBudget(\'' + b.id + '\')">Del</button></div></div>';
+      html += '<div style="margin-top:14px;">';
+      html += '<div style="display:flex;justify-content:space-between;font-size:13px;font-family:var(--font-mono);margin-bottom:6px;"><span style="color:' + (over ? "var(--expense)" : "var(--text)") + ';">' + fmt(b.spent) + '</span><span style="color:var(--muted);">of ' + fmt(limit) + '</span></div>';
+      html += '<div style="height:8px;background:var(--border);border-radius:4px;overflow:hidden;"><div style="width:' + b.pct + '%;height:100%;background:' + (over ? "var(--expense)" : "var(--gold)") + ';"></div></div>';
+      if (b.rolloverAmount > 0) html += '<div style="font-size:11px;color:var(--income);margin-top:6px;">Includes ' + fmt(b.rolloverAmount) + ' carried over from last month</div>';
+      if (over) html += '<div style="font-size:11px;color:var(--expense);margin-top:6px;">Over budget by ' + fmt(b.spent - limit) + '</div>';
+      html += '</div></div>';
+    });
+    html += '</div>';
+  }
+  return html;
+}
+function deleteBudget(id) { data.budgets = data.budgets.filter(function (b) { return b.id !== id; }); saveData(); render(); }
+
+// ---------------- goals tab ----------------
+function renderGoals() {
+  var html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">';
+  html += '<div class="label">Savings goals</div><button class="btn-gold" onclick="openGoalModal()">+ New goal</button></div>';
+  if (data.goals.length === 0) {
+    html += '<div class="empty">No savings goals yet. Set a target to start tracking progress.</div>';
+  } else {
+    html += '<div class="grid-cards">';
+    data.goals.forEach(function (g) {
+      var pct = g.target ? Math.min(100, (g.saved / g.target) * 100) : 0;
+      var reminder = goalReminder(g);
+      html += '<div class="card" style="border-color:' + (reminder ? (reminder.level === "overdue" ? "var(--expense)" : "var(--gold)") : "var(--border)") + ';">';
+      html += '<div style="display:flex;justify-content:space-between;align-items:flex-start;">';
+      html += '<div><div style="font-size:14px;font-weight:600;">' + esc(g.name) + '</div>';
+      if (g.deadline) html += '<div style="font-size:11px;color:var(--muted);margin-top:2px;">By ' + fmtDate(g.deadline) + '</div>';
+      if (reminder) html += '<div style="font-size:11px;font-weight:600;margin-top:4px;color:' + (reminder.level === "overdue" ? "var(--expense)" : "var(--gold)") + ';">' + reminder.label + '</div>';
+      html += '</div><div style="display:flex;gap:6px;"><button class="btn-ghost" onclick="openGoalModal(\'' + g.id + '\')">Edit</button><button class="btn-ghost" onclick="deleteGoal(\'' + g.id + '\')">Del</button></div></div>';
+      html += '<div style="margin-top:14px;">';
+      html += '<div style="display:flex;justify-content:space-between;font-size:13px;font-family:var(--font-mono);margin-bottom:6px;"><span>' + fmt(g.saved) + '</span><span style="color:var(--muted);">of ' + fmt(g.target) + '</span></div>';
+      html += '<div style="height:8px;background:var(--border);border-radius:4px;overflow:hidden;"><div style="width:' + pct + '%;height:100%;background:var(--income);"></div></div>';
+      html += '<div style="display:flex;gap:6px;margin-top:12px;">';
+      html += '<button onclick="contributeGoal(\'' + g.id + '\',500)" style="flex:1;background:var(--surface2);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:6px 0;font-size:12px;">+ Quick add</button>';
+      html += '<input id="contrib-' + g.id + '" placeholder="Amount" style="flex:1;">';
+      html += '<button class="btn-ghost" onclick="submitContribute(\'' + g.id + '\')">Add</button>';
+      html += '</div></div></div>';
+    });
+    html += '</div>';
+  }
+  return html;
+}
+function deleteGoal(id) { data.goals = data.goals.filter(function (g) { return g.id !== id; }); saveData(); render(); }
+function contributeGoal(id, amount) {
+  var g = data.goals.filter(function (x) { return x.id === id; })[0];
+  if (g) g.saved = Math.max(0, g.saved + amount);
+  saveData(); render();
+}
+function submitContribute(id) {
+  var el = document.getElementById("contrib-" + id);
+  var n = parseFloat(el.value);
+  if (!isNaN(n) && n !== 0) contributeGoal(id, n);
+}
+
+// ---------------- accounts tab ----------------
+function renderAccounts() {
+  var html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">';
+  html += '<div class="label">Accounts</div><button class="btn-gold" onclick="openAccountModal()">+ New account</button></div>';
+  html += '<div class="grid-cards">';
+  data.accounts.forEach(function (a) {
+    var bal = balanceOf(a.id);
+    html += '<div class="card">';
+    html += '<div style="display:flex;justify-content:space-between;align-items:flex-start;">';
+    html += '<div><div style="font-size:14px;font-weight:600;">' + esc(a.name) + '</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">' + esc(a.type) + '</div></div>';
+    html += '<div style="display:flex;gap:6px;"><button class="btn-ghost" onclick="openAccountModal(\'' + a.id + '\')">Edit</button><button class="btn-ghost" onclick="deleteAccount(\'' + a.id + '\')">Del</button></div></div>';
+    html += '<div style="margin-top:16px;font-family:var(--font-mono);font-size:20px;color:' + (bal < 0 ? "var(--expense)" : "var(--text)") + ';">' + fmt(bal) + '</div></div>';
+  });
+  html += '</div>';
+  return html;
+}
+function deleteAccount(id) {
+  data.accounts = data.accounts.filter(function (a) { return a.id !== id; });
+  data.transactions = data.transactions.filter(function (t) { return t.accountId !== id && t.toAccountId !== id; });
+  saveData(); render();
+}
+
+// ---------------- settings tab ----------------
+function renderSettings() {
+  var cur = currency();
+  var html = '<div style="max-width:420px;display:flex;flex-direction:column;gap:22px;">';
+  html += '<div><div class="label">Currency</div><select onchange="setCurrency(this.value)" style="width:100%;margin-top:10px;">';
+  CURRENCIES.forEach(function (c) { html += '<option value="' + c.code + '"' + (cur.code === c.code ? " selected" : "") + '>' + c.symbol + ' \u2014 ' + c.code + '</option>'; });
+  html += '</select></div>';
+  html += '<div><div class="label">Backup</div><button onclick="exportCSV()" style="margin-top:10px;background:transparent;border:1px solid var(--border);color:var(--text);border-radius:6px;padding:8px 14px;font-size:13px;">Export transactions as CSV</button></div>';
+  html += '<div><div class="label">Data</div>';
+  if (!ui.confirmReset) {
+    html += '<button onclick="toggleConfirmReset(true)" style="margin-top:10px;background:transparent;border:1px solid var(--expense);color:var(--expense);border-radius:6px;padding:8px 14px;font-size:13px;">Reset all data</button>';
+  } else {
+    html += '<div style="margin-top:10px;display:flex;gap:8px;">';
+    html += '<button onclick="resetAll()" style="background:var(--expense);color:#14161A;border:none;border-radius:6px;padding:8px 14px;font-size:13px;font-weight:600;">Confirm reset</button>';
+    html += '<button onclick="toggleConfirmReset(false)" style="background:transparent;border:1px solid var(--border);color:var(--text);border-radius:6px;padding:8px 14px;font-size:13px;">Cancel</button></div>';
+  }
+  html += '</div></div>';
+  return html;
+}
+function setCurrency(code) { data.settings.currency = code; saveData(); render(); }
+function toggleConfirmReset(v) { ui.confirmReset = v; render(); }
+function resetAll() {
+  data.accounts = [{ id: uid(), name: "Cash", type: "Cash", initialBalance: 0 }];
+  data.transactions = []; data.budgets = []; data.goals = [];
+  ui.confirmReset = false;
+  saveData(); render();
+}
+function exportCSV() {
+  function accName(id) { var a = data.accounts.filter(function (x) { return x.id === id; })[0]; return a ? a.name : ""; }
+  var header = ["Date", "Type", "Category", "Account", "To account", "Amount", "Note"];
+  var rows = data.transactions.slice().sort(function (a, b) { return new Date(a.date) - new Date(b.date); }).map(function (t) {
+    return [t.date ? t.date.slice(0, 10) : "", t.type, t.category || "", accName(t.accountId), t.toAccountId ? accName(t.toAccountId) : "", t.amount, t.note || ""];
+  });
+  var csv = [header].concat(rows).map(function (r) {
+    return r.map(function (f) { return '"' + String(f).replace(/"/g, '""') + '"'; }).join(",");
+  }).join("\n");
+  var blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement("a");
+  a.href = url; a.download = "transactions-" + new Date().toISOString().slice(0, 10) + ".csv";
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+function addCustomCategory(kind, name) {
+  if (!data.customCategories) data.customCategories = { expense: [], income: [] };
+  var list = data.customCategories[kind] || (data.customCategories[kind] = []);
+  var base = kind === "expense" ? EXPENSE_CATEGORIES : INCOME_CATEGORIES;
+  var exists = base.concat(list).some(function (x) { return x.toLowerCase() === name.toLowerCase(); });
+  if (!exists) list.push(name);
+  saveData();
+}
+
+// ---------------- modals ----------------
+function closeModal() { ui.modal = null; render(); }
+function setDraftField(key, val) {
+  ui.modal.draft[key] = val;
+  if (key === "category" && val !== "__new__") ui.modal.draft.newCategoryName = "";
+  render();
+}
+
+function openTransactionModal(id) {
+  var editing = id ? data.transactions.filter(function (t) { return t.id === id; })[0] : null;
+  var type = (editing && editing.type) || "expense";
+  var cats = type === "income" ? getIncomeCats() : getExpenseCats();
+  ui.modal = {
+    kind: "transaction", editingId: editing ? editing.id : null,
+    draft: {
+      type: type,
+      category: (editing && editing.category) || cats[0],
+      amount: editing ? String(editing.amount) : "",
+      accountId: (editing && editing.accountId) || (data.accounts[0] && data.accounts[0].id) || "",
+      toAccountId: (editing && editing.toAccountId) || (data.accounts[1] ? data.accounts[1].id : (data.accounts[0] && data.accounts[0].id) || ""),
+      date: editing ? editing.date.slice(0, 10) : new Date().toISOString().slice(0, 10),
+      note: (editing && editing.note) || "",
+      newCategoryName: "", error: "",
+    },
+  };
+  render();
+}
+function setDraftType(t) {
+  var d = ui.modal.draft;
+  d.type = t;
+  if (t !== "transfer") {
+    var cats = t === "income" ? getIncomeCats() : getExpenseCats();
+    d.category = cats[0];
+    d.newCategoryName = "";
+  }
+  render();
+}
+function submitTransactionModal(e) {
+  e.preventDefault();
+  var d = ui.modal.draft;
+  var amt = parseFloat(d.amount);
+  if (!amt || amt <= 0) { d.error = "Enter a valid amount"; render(); return; }
+  if (!d.accountId) { d.error = "Select an account"; render(); return; }
+  if (d.type === "transfer" && (!d.toAccountId || d.toAccountId === d.accountId)) { d.error = "Choose a different destination account"; render(); return; }
+  var finalCategory = d.category;
+  if (d.type !== "transfer" && d.category === "__new__") {
+    var trimmed = (d.newCategoryName || "").trim();
+    if (!trimmed) { d.error = "Enter a name for the new category"; render(); return; }
+    finalCategory = trimmed;
+    addCustomCategory(d.type === "income" ? "income" : "expense", trimmed);
+  }
+  var tx = {
+    id: ui.modal.editingId || uid(), type: d.type, amount: amt,
+    category: d.type === "transfer" ? "Transfer" : finalCategory,
+    accountId: d.accountId, toAccountId: d.type === "transfer" ? d.toAccountId : undefined,
+    date: d.date, note: d.note,
+  };
+  if (ui.modal.editingId) {
+    var i = data.transactions.findIndex(function (t) { return t.id === tx.id; });
+    data.transactions[i] = tx;
+  } else data.transactions.push(tx);
+  saveData(); ui.modal = null; render();
+}
+
+function openAccountModal(id) {
+  var editing = id ? data.accounts.filter(function (a) { return a.id === id; })[0] : null;
+  ui.modal = {
+    kind: "account", editingId: editing ? editing.id : null,
+    draft: { name: (editing && editing.name) || "", type: (editing && editing.type) || ACCOUNT_TYPES[0], initialBalance: editing ? String(editing.initialBalance) : "0", error: "" },
+  };
+  render();
+}
+function submitAccountModal(e) {
+  e.preventDefault();
+  var d = ui.modal.draft;
+  if (!d.name.trim()) { d.error = "Enter an account name"; render(); return; }
+  var bal = parseFloat(d.initialBalance);
+  var acc = { id: ui.modal.editingId || uid(), name: d.name.trim(), type: d.type, initialBalance: isNaN(bal) ? 0 : bal };
+  if (ui.modal.editingId) {
+    var i = data.accounts.findIndex(function (a) { return a.id === acc.id; });
+    data.accounts[i] = acc;
+  } else data.accounts.push(acc);
+  saveData(); ui.modal = null; render();
+}
+
+function openBudgetModal(id) {
+  var editing = id ? data.budgets.filter(function (b) { return b.id === id; })[0] : null;
+  ui.modal = {
+    kind: "budget", editingId: editing ? editing.id : null,
+    draft: { category: (editing && editing.category) || getExpenseCats()[0], newCategoryName: "", limit: editing ? String(editing.limit) : "", rollover: (editing && editing.rollover) || false, error: "" },
+  };
+  render();
+}
+function submitBudgetModal(e) {
+  e.preventDefault();
+  var d = ui.modal.draft;
+  var lim = parseFloat(d.limit);
+  if (!lim || lim <= 0) { d.error = "Enter a valid limit"; render(); return; }
+  var finalCategory = d.category;
+  if (d.category === "__new__") {
+    var trimmed = (d.newCategoryName || "").trim();
+    if (!trimmed) { d.error = "Enter a name for the new category"; render(); return; }
+    finalCategory = trimmed;
+  }
+  var dup = data.budgets.filter(function (b) { return b.category === finalCategory && b.id !== ui.modal.editingId; })[0];
+  if (dup) { d.error = "A budget for this category already exists"; render(); return; }
+  if (d.category === "__new__") addCustomCategory("expense", finalCategory);
+  var budget = { id: ui.modal.editingId || uid(), category: finalCategory, limit: lim, rollover: !!d.rollover };
+  if (ui.modal.editingId) {
+    var i = data.budgets.findIndex(function (b) { return b.id === budget.id; });
+    data.budgets[i] = budget;
+  } else data.budgets.push(budget);
+  saveData(); ui.modal = null; render();
+}
+
+function openGoalModal(id) {
+  var editing = id ? data.goals.filter(function (g) { return g.id === id; })[0] : null;
+  ui.modal = {
+    kind: "goal", editingId: editing ? editing.id : null,
+    draft: {
+      name: (editing && editing.name) || "", target: editing ? String(editing.target) : "",
+      saved: editing ? String(editing.saved) : "0", deadline: (editing && editing.deadline) ? editing.deadline.slice(0, 10) : "", error: "",
+    },
+  };
+  render();
+}
+function submitGoalModal(e) {
+  e.preventDefault();
+  var d = ui.modal.draft;
+  if (!d.name.trim()) { d.error = "Enter a goal name"; render(); return; }
+  var t = parseFloat(d.target);
+  if (!t || t <= 0) { d.error = "Enter a valid target amount"; render(); return; }
+  var s = parseFloat(d.saved) || 0;
+  var goal = { id: ui.modal.editingId || uid(), name: d.name.trim(), target: t, saved: s, deadline: d.deadline || undefined };
+  if (ui.modal.editingId) {
+    var i = data.goals.findIndex(function (g) { return g.id === goal.id; });
+    data.goals[i] = goal;
+  } else data.goals.push(goal);
+  saveData(); ui.modal = null; render();
+}
+
+function renderModal() {
+  var m = ui.modal;
+  if (m.kind === "transaction") return renderTransactionModal(m);
+  if (m.kind === "account") return renderAccountModal(m);
+  if (m.kind === "budget") return renderBudgetModal(m);
+  if (m.kind === "goal") return renderGoalModal(m);
+  return "";
+}
+
+function modalShellStart(title) {
+  var html = '<div class="modal-overlay"><div class="modal-box">';
+  html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">';
+  html += '<div style="font-size:15px;font-weight:600;">' + title + '</div>';
+  html += '<button class="btn-ghost" onclick="closeModal()">Close</button></div>';
+  return html;
+}
+function modalShellEnd() { return "</div></div>"; }
+function fieldLabel(text) { return '<label style="font-size:12px;color:var(--muted);margin-bottom:6px;display:block;">' + text + '</label>'; }
+
+function renderTransactionModal(m) {
+  var d = m.draft;
+  var cats = d.type === "income" ? getIncomeCats() : getExpenseCats();
+  var html = modalShellStart(m.editingId ? "Edit entry" : "New entry");
+  html += '<form onsubmit="submitTransactionModal(event)" style="display:flex;flex-direction:column;gap:12px;">';
+  html += '<div style="display:flex;gap:6px;">';
+  ["expense", "income", "transfer"].forEach(function (t) {
+    var active = d.type === t;
+    var bg = active ? (t === "income" ? "var(--income)" : t === "expense" ? "var(--expense)" : "var(--transfer)") : "var(--surface2)";
+    html += '<button type="button" onclick="setDraftType(\'' + t + '\')" style="flex:1;padding:8px 0;border-radius:6px;font-size:12px;font-weight:600;text-transform:capitalize;background:' + bg + ';color:' + (active ? "#14161A" : "var(--muted)") + ';border:1px solid var(--border);">' + t + '</button>';
+  });
+  html += '</div>';
+  html += '<div>' + fieldLabel("Amount") + '<input id="tx-amount" value="' + esc(d.amount) + '" oninput="setDraftField(\'amount\', this.value)" placeholder="0.00" inputmode="decimal" style="width:100%;"></div>';
+  if (d.type !== "transfer") {
+    html += '<div>' + fieldLabel("Category") + '<select onchange="setDraftField(\'category\', this.value)" style="width:100%;">';
+    cats.forEach(function (cat) { html += '<option value="' + esc(cat) + '"' + (d.category === cat ? " selected" : "") + '>' + esc(cat) + '</option>'; });
+    html += '<option value="__new__"' + (d.category === "__new__" ? " selected" : "") + '>+ Add new category</option></select>';
+    if (d.category === "__new__") html += '<input id="tx-newcat" value="' + esc(d.newCategoryName) + '" oninput="setDraftField(\'newCategoryName\', this.value)" placeholder="e.g. Pet care" style="width:100%;margin-top:8px;">';
+    html += '</div>';
+  }
+  html += '<div>' + fieldLabel(d.type === "transfer" ? "From account" : "Account") + '<select onchange="setDraftField(\'accountId\', this.value)" style="width:100%;">';
+  data.accounts.forEach(function (a) { html += '<option value="' + a.id + '"' + (d.accountId === a.id ? " selected" : "") + '>' + esc(a.name) + '</option>'; });
+  html += '</select></div>';
+  if (d.type === "transfer") {
+    html += '<div>' + fieldLabel("To account") + '<select onchange="setDraftField(\'toAccountId\', this.value)" style="width:100%;">';
+    data.accounts.forEach(function (a) { html += '<option value="' + a.id + '"' + (d.toAccountId === a.id ? " selected" : "") + '>' + esc(a.name) + '</option>'; });
+    html += '</select></div>';
+  }
+  html += '<div>' + fieldLabel("Date") + '<input type="date" value="' + esc(d.date) + '" onchange="setDraftField(\'date\', this.value)" style="width:100%;"></div>';
+  html += '<div>' + fieldLabel("Note (optional)") + '<input id="tx-note" value="' + esc(d.note) + '" oninput="setDraftField(\'note\', this.value)" placeholder="e.g. Groceries at the market" style="width:100%;"></div>';
+  if (d.error) html += '<div style="color:var(--expense);font-size:12px;">' + esc(d.error) + '</div>';
+  html += '<button type="submit" class="btn-gold" style="border:none;padding:10px 0;margin-top:4px;">' + (m.editingId ? "Save changes" : "Add entry") + '</button>';
+  html += '</form>' + modalShellEnd();
+  return html;
+}
+
+function renderAccountModal(m) {
+  var d = m.draft;
+  var html = modalShellStart(m.editingId ? "Edit account" : "New account");
+  html += '<form onsubmit="submitAccountModal(event)" style="display:flex;flex-direction:column;gap:12px;">';
+  html += '<div>' + fieldLabel("Account name") + '<input id="acc-name" value="' + esc(d.name) + '" oninput="setDraftField(\'name\', this.value)" placeholder="e.g. HDFC savings" style="width:100%;"></div>';
+  html += '<div>' + fieldLabel("Type") + '<select onchange="setDraftField(\'type\', this.value)" style="width:100%;">';
+  ACCOUNT_TYPES.forEach(function (t) { html += '<option value="' + t + '"' + (d.type === t ? " selected" : "") + '>' + t + '</option>'; });
+  html += '</select></div>';
+  html += '<div>' + fieldLabel("Starting balance") + '<input id="acc-bal" value="' + esc(d.initialBalance) + '" oninput="setDraftField(\'initialBalance\', this.value)" inputmode="decimal" style="width:100%;"></div>';
+  if (d.error) html += '<div style="color:var(--expense);font-size:12px;">' + esc(d.error) + '</div>';
+  html += '<button type="submit" class="btn-gold" style="border:none;padding:10px 0;margin-top:4px;">' + (m.editingId ? "Save changes" : "Add account") + '</button>';
+  html += '</form>' + modalShellEnd();
+  return html;
+}
+
+function renderBudgetModal(m) {
+  var d = m.draft;
+  var cats = getExpenseCats();
+  var html = modalShellStart(m.editingId ? "Edit budget" : "New budget");
+  html += '<form onsubmit="submitBudgetModal(event)" style="display:flex;flex-direction:column;gap:12px;">';
+  html += '<div>' + fieldLabel("Category") + '<select onchange="setDraftField(\'category\', this.value)" style="width:100%;">';
+  cats.forEach(function (cat) { html += '<option value="' + esc(cat) + '"' + (d.category === cat ? " selected" : "") + '>' + esc(cat) + '</option>'; });
+  html += '<option value="__new__"' + (d.category === "__new__" ? " selected" : "") + '>+ Add new category</option></select>';
+  if (d.category === "__new__") html += '<input id="budget-newcat" value="' + esc(d.newCategoryName) + '" oninput="setDraftField(\'newCategoryName\', this.value)" placeholder="e.g. Pet care" style="width:100%;margin-top:8px;">';
+  html += '</div>';
+  html += '<div>' + fieldLabel("Monthly limit") + '<input id="budget-limit" value="' + esc(d.limit) + '" oninput="setDraftField(\'limit\', this.value)" inputmode="decimal" placeholder="0.00" style="width:100%;"></div>';
+  html += '<label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text);cursor:pointer;"><input type="checkbox" ' + (d.rollover ? "checked" : "") + ' onchange="setDraftField(\'rollover\', this.checked)">Carry unused budget into next month</label>';
+  if (d.error) html += '<div style="color:var(--expense);font-size:12px;">' + esc(d.error) + '</div>';
+  html += '<button type="submit" class="btn-gold" style="border:none;padding:10px 0;margin-top:4px;">' + (m.editingId ? "Save changes" : "Add budget") + '</button>';
+  html += '</form>' + modalShellEnd();
+  return html;
+}
+
+function renderGoalModal(m) {
+  var d = m.draft;
+  var html = modalShellStart(m.editingId ? "Edit goal" : "New goal");
+  html += '<form onsubmit="submitGoalModal(event)" style="display:flex;flex-direction:column;gap:12px;">';
+  html += '<div>' + fieldLabel("Goal name") + '<input id="goal-name" value="' + esc(d.name) + '" oninput="setDraftField(\'name\', this.value)" placeholder="e.g. Emergency fund" style="width:100%;"></div>';
+  html += '<div>' + fieldLabel("Target amount") + '<input id="goal-target" value="' + esc(d.target) + '" oninput="setDraftField(\'target\', this.value)" inputmode="decimal" placeholder="0.00" style="width:100%;"></div>';
+  html += '<div>' + fieldLabel("Already saved") + '<input id="goal-saved" value="' + esc(d.saved) + '" oninput="setDraftField(\'saved\', this.value)" inputmode="decimal" style="width:100%;"></div>';
+  html += '<div>' + fieldLabel("Target date (optional)") + '<input type="date" value="' + esc(d.deadline) + '" onchange="setDraftField(\'deadline\', this.value)" style="width:100%;"></div>';
+  if (d.error) html += '<div style="color:var(--expense);font-size:12px;">' + esc(d.error) + '</div>';
+  html += '<button type="submit" class="btn-gold" style="border:none;padding:10px 0;margin-top:4px;">' + (m.editingId ? "Save changes" : "Add goal") + '</button>';
+  html += '</form>' + modalShellEnd();
+  return html;
+}
+
+// ---------------- boot ----------------
+render();
+</script>
+</body>
+</html>
